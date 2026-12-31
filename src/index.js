@@ -75,27 +75,27 @@ function selectExprList(select) {
  * @param {(select: object) => void} visit
  */
 function forEachSelect(query, visit) {
+  const handlePipeStage = (stage) => {
+    if (stage.op === "select" || stage.op === "extend" || stage.op === "window") {
+      visit({ projections: stage.projections, from: [] });
+    } else if (stage.op === "aggregate") {
+      visit({ projections: stage.aggregates, from: [], groupBy: stage.groupBy, aggregated: true });
+    } else if (stage.op === "join") {
+      visit({ projections: [], from: [stage.source] });
+    }
+  };
+
   const walkBody = (body) => {
     if (!body) {return;}
     if (body.kind === "select") {
       visit(body);
-      return;
-    }
-    if (body.kind === "setop") {
+    } else if (body.kind === "setop") {
       walkBody(body.left);
       walkBody(body.right);
-      return;
-    }
-    if (body.kind === "pipe") {
+    } else if (body.kind === "pipe") {
       walkBody(body.input);
       for (const stage of body.stages ?? []) {
-        if (stage.op === "select" || stage.op === "extend" || stage.op === "window") {
-          visit({ projections: stage.projections, from: [] });
-        } else if (stage.op === "aggregate") {
-          visit({ projections: stage.aggregates, from: [], groupBy: stage.groupBy, aggregated: true });
-        } else if (stage.op === "join") {
-          visit({ projections: [], from: [stage.source] });
-        }
+        handlePipeStage(stage);
       }
     }
   };
@@ -199,6 +199,32 @@ function buildStructure({ ast, scopes, source, base, schema }) {
     if (!tables.has(key)) {tables.set(key, ref);}
   };
 
+  const handleSelectSources = (select) => {
+    const sources = (select.from ?? []).map(sourceRef);
+    for (const ref of sources) {addTable(ref);}
+    return sources;
+  };
+
+  const handleSelectAggregations = (select) => {
+    if (select.aggregated) {aggregated = true;}
+    if (select.where) {filters.push(spanText(source, base, select.where));}
+    if (select.having && having === undefined) {having = spanText(source, base, select.having);}
+    for (const expr of select.groupBy ?? []) {groupBy.push(spanText(source, base, expr));}
+  };
+
+  const handleSelectJoins = (select, sources) => {
+    for (const join of select.joins ?? []) {
+      const index = (select.from ?? []).indexOf(join.source);
+      relations.push({
+        kind: join.kind,
+        left: index > 0 ? sources[index - 1] : undefined,
+        right: sourceRef(join.source),
+        ...(join.using ? { using: [...join.using] } : {}),
+        ...(join.on ? { on: spanText(source, base, join.on) } : {}),
+      });
+    }
+  };
+
   for (const query of allQueryExprs(ast)) {
     for (const cte of query.ctes ?? []) {addTable({ kind: "cte", name: cte.name });}
 
@@ -206,24 +232,9 @@ function buildStructure({ ast, scopes, source, base, schema }) {
       if (select.unsupported?.includes("non-query")) {return;}
       hasQuery = true;
 
-      const sources = (select.from ?? []).map(sourceRef);
-      for (const ref of sources) {addTable(ref);}
-
-      if (select.aggregated) {aggregated = true;}
-      if (select.where) {filters.push(spanText(source, base, select.where));}
-      if (select.having && having === undefined) {having = spanText(source, base, select.having);}
-      for (const expr of select.groupBy ?? []) {groupBy.push(spanText(source, base, expr));}
-
-      for (const join of select.joins ?? []) {
-        const index = (select.from ?? []).indexOf(join.source);
-        relations.push({
-          kind: join.kind,
-          left: index > 0 ? sources[index - 1] : undefined,
-          right: sourceRef(join.source),
-          ...(join.using ? { using: [...join.using] } : {}),
-          ...(join.on ? { on: spanText(source, base, join.on) } : {}),
-        });
-      }
+      const sources = handleSelectSources(select);
+      handleSelectAggregations(select);
+      handleSelectJoins(select, sources);
 
       for (const expr of selectExprList(select)) {collectFunctions(expr, functions, source, base);}
     });
